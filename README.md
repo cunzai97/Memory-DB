@@ -23,7 +23,7 @@ We removed everything that constrains the model. The memory system should be a t
 ```
 ┌──────────────┐      ┌─────────────┐       ┌──────────────┐
 │  MCP Server   │─────▶│    Qdrant   │◀──────│              │
-│  (3 tools)    │◀─────│  :6333      │       │ llama.cpp    │
+│  (4 tools)    │◀─────│  :6333      │       │ llama.cpp    │
 └──────────────┘      └─────────────┘       │  :8081       │
                                           │  /v1/embed   │
                                           └──────────────┘
@@ -130,9 +130,9 @@ store_memory(content="Python是一门动态类型的编程语言")
 → {"id": "e5f6g7h8-...", "deduped": true}  // replaced the duplicate
 ```
 
-### `get_memories(query, limit=5, min_score=0.5)`
+### `get_memories(query, limit=5, min_score=0.5, tags?, days?)`
 
-Search memories by cosine similarity. min_score=0.5 (default), 0.8+ for strict matching, <0.3 is noise. Each hit increments `recall_count`. Returns sorted list of `{id, content, score, tags?, recall_count}` or `[]`.
+Hybrid semantic + keyword search with optional `tags` and `days` filters, plus recency/recall reranking. `min_score=0.5` (default), 0.8+ for strict matching. Only returned hits increment `recall_count`. Returns sorted list of `{id, content, score, tags?, recall_count}` or `[]`.
 
 ```
 get_memories(query="动态类型")
@@ -143,19 +143,19 @@ get_memories(query="动态类型")
 get_memories(query="动态类型", min_score=0.2)
 ```
 
-### `update_memory(memory_id, content?, oldText?, newText?, tags?)`
+### `update_memory(memory_id, content?, old_text?, new_text?, tags?)`
 
 Update a memory's content and/or tags by ID. Supports two modes:
 - **Full replace**: `content="..."` — replaces entire content; vector is re-encoded.
-- **Partial replace**: `oldText="match" newText="replace"` — finds exact substring and substitutes; vector is re-encoded.
+- **Partial replace**: `old_text="match" new_text="replace"` — finds exact substring and substitutes; vector is re-encoded.
 
-At least one of content, tags, or (oldText+newText) must be provided. `content` and `(oldText+newText)` are mutually exclusive. Returns `{updated: true, id, changes, update_type}`.
+At least one of content, tags, or (old_text+new_text) must be provided. `content` and `(old_text+new_text)` are mutually exclusive. Returns `{updated: true, id, changes, update_type}`.
 
 ```
 update_memory(memory_id="a1b2c3d4-...", content="updated text")
 → {"updated": true, "id": "a1b2c3d4-...", "changes": {"content": true}, "update_type": "full_replace"}
 
-update_memory(memory_id="a1b2c3d4-...", oldText="old", newText="new")
+update_memory(memory_id="a1b2c3d4-...", old_text="old", new_text="new")
 → {"updated": true, "id": "a1b2c3d4-...", "changes": {"content": true}, "update_type": "partial_replace"}
 
 update_memory(memory_id="a1b2c3d4-...", tags=["new-tag"])
@@ -173,7 +173,7 @@ delete_memory(memory_id="a1b2c3d4-...")
 
 ### Embedding API Limit
 
-Content must be <1024 tokens (embedding API limit). Longer text causes a 400 error.
+Long content (>1500 chars by default, configurable via `MAX_CHUNK_CHARS`) is automatically chunked into overlapping segments sharing a `group_id`, and deduplicated per group during search.
 
 ### Token Cost
 
@@ -256,7 +256,7 @@ src/memory_simple/
 ├── embedding.py   # Embedding API client (httpx)
 ├── service.py     # MemoryService — core store/get/update
 ├── admin.py       # MemoryAdmin — backup/import/rebuild/purge
-├── server.py      # MCP server — exposes 3 tools
+├── server.py      # MCP server — exposes 4 tools
 └── manage.py      # CLI — admin operations
 ```
 

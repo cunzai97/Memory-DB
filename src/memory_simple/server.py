@@ -1,5 +1,6 @@
-"""MCP server — 3 tools: store_memory, get_memories, update_memory."""
+"""MCP server — 4 tools: store_memory, get_memories, update_memory, delete_memory."""
 
+import argparse
 import asyncio
 import logging
 from typing import Any
@@ -22,11 +23,12 @@ async def store_memory(
     tags: list[str] | None = None,
     dedup_threshold: float = 0.85,
 ) -> dict[str, Any]:
-    """Store a memory (text → vector). Dedup threshold ≥ 0.85 replaces similar memories; set to 0 to disable. Returns: {id, deduped}. Must be <1024 tokens."""
+    """Store a memory (auto-chunks long text). Dedup threshold ≥ 0.85 updates similar memory in-place; 0 disables. Returns: {id, deduped}."""
     try:
         return await service.store_memory(
             content=content,
-            tags=tags, dedup_threshold=dedup_threshold
+            tags=tags,
+            dedup_threshold=dedup_threshold,
         )
     except ValueError as e:
         return {
@@ -43,10 +45,18 @@ async def get_memories(
     query: str,
     limit: int = 5,
     min_score: float = 0.5,
+    tags: list[str] | None = None,
+    days: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Search memories by cosine similarity. min_score=0.5 default; each hit increments recall_count. Returns: sorted [{id, content, score, ...}] or []."""
+    """Hybrid semantic+keyword search with optional tags/days filters and recency reranking. Returns: [{id, content, score, ...}] or []."""
     try:
-        return await service.get_memories(query=query, limit=limit, min_score=min_score)
+        return await service.get_memories(
+            query=query,
+            limit=limit,
+            min_score=min_score,
+            tags=tags,
+            days=days,
+        )
     except Exception as e:
         logger.error("get_memories failed: %s", e)
         return [{
@@ -63,7 +73,7 @@ async def update_memory(
     new_text: str | None = None,
     tags: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Update a memory's content/tags by ID. Supports full replace (content) or partial replace (oldText→newText). Content change re-encodes vector. Returns: {updated: true, id, changes}."""
+    """Update a memory by ID. Supports full replace (content) or partial replace (old_text→new_text). Returns: {updated: true, id, changes}."""
     try:
         return await service.update_memory(
             memory_id=memory_id,
@@ -73,13 +83,17 @@ async def update_memory(
             tags=tags,
         )
     except ValueError as e:
-        return {"error": str(e), "hint": 'update_memory(memory_id="uuid", oldText="match", newText="replace")'}
+        return {
+            "error": str(e),
+            "hint": 'update_memory(memory_id="uuid", old_text="match", new_text="replace")',
+        }
     except Exception as e:
         logger.error("update_memory failed: %s", e)
         return {
             "error": f"MEMORY_LAYER_DEGRADED: {e}",
-            "hint": 'update_memory(memory_id="uuid", oldText="match", newText="replace")',
+            "hint": 'update_memory(memory_id="uuid", old_text="match", new_text="replace")',
         }
+
 
 @mcp.tool()
 async def delete_memory(
@@ -96,10 +110,9 @@ async def delete_memory(
         }
 
 
-def main() -> None:
+def main(transport: str = "stdio") -> None:
     logging.basicConfig(level=logging.INFO)
 
-    # P0: Health check embedding API at startup
     async def check_health():
         ok, msg = await health_check(service.embedding_url)
         if ok:
@@ -107,13 +120,20 @@ def main() -> None:
         else:
             logger.error("Embedding API check failed: %s", msg)
             logger.error("Server will start but operations will fail.")
-            # Don't exit — let the server start, but warn loudly
 
     asyncio.run(check_health())
 
-    logger.info("Starting Memory-DB MCP server")
-    mcp.run()
+    logger.info("Starting Memory-DB MCP server (transport=%s)", transport)
+    mcp.run(transport=transport)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Memory-DB MCP server")
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "sse"],
+        default="stdio",
+        help="Transport protocol (default: stdio)",
+    )
+    args = parser.parse_args()
+    main(transport=args.transport)

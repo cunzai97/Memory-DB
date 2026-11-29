@@ -20,7 +20,9 @@ def mock_qdrant():
     collections_resp.collections = []
     client.get_collections.return_value = collections_resp
 
-    # Default: query_points returns empty (for list_memories)
+    # Default: scroll returns empty
+    client.scroll.return_value = ([], None)
+    # Default: query_points returns empty
     response = MagicMock()
     response.points = []
     client.query_points.return_value = response
@@ -31,22 +33,28 @@ def mock_qdrant():
 
 @pytest.fixture
 def mock_encode():
-    """Replace the embedding API call."""
+    """Replace the embedding API calls."""
+
     async def fake_encode(text, url=None):
         return [0.1] * 1024
 
+    async def fake_encode_batch(texts, url=None):
+        return [[0.1] * 1024 for _ in texts]
+
     with patch("memory_simple.service._encode", new=fake_encode):
-        with patch("memory_simple.admin._encode", new=fake_encode):
-            yield
+        with patch("memory_simple.service._encode_batch", new=fake_encode_batch):
+            with patch("memory_simple.admin._encode_batch", new=fake_encode_batch):
+                yield
 
 
 @pytest.fixture
 def admin(mock_qdrant, mock_encode) -> MemoryAdmin:
-    svc = MemoryService()
+    svc = MemoryService(vector_size=1024)
     return MemoryAdmin(service=svc)
 
 
 # ── list_memories ────────────────────────────────────────────────
+
 
 @pytest.mark.asyncio
 async def test_list_memories_empty(admin, mock_qdrant):
@@ -66,9 +74,7 @@ async def test_list_memories_with_data(admin, mock_qdrant):
         "last_recalled_at": "2026-06-01T00:00:00Z",
     }
 
-    response = MagicMock()
-    response.points = [mock_point]
-    mock_qdrant.query_points.return_value = response
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
     results = await admin.list_memories(limit=10)
     assert len(results) == 1
@@ -78,6 +84,7 @@ async def test_list_memories_with_data(admin, mock_qdrant):
 
 # ── export_to_json ────────────────────────────────────────────────
 
+
 @pytest.mark.asyncio
 async def test_export_to_json(admin, mock_qdrant):
     mock_point = MagicMock()
@@ -85,16 +92,10 @@ async def test_export_to_json(admin, mock_qdrant):
     mock_point.payload = {
         "content": "Export test",
         "created_at": "2026-01-01T00:00:00Z",
-        "project_id": "test",
         "recall_count": 0,
     }
 
-    response1 = MagicMock()
-    response1.points = [mock_point]
-    response2 = MagicMock()
-    response2.points = []  # Second call returns empty (end of pagination)
-
-    mock_qdrant.query_points.side_effect = [response1, response2]
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
         export_path = f.name
@@ -104,7 +105,6 @@ async def test_export_to_json(admin, mock_qdrant):
         assert result["total_count"] == 1
         assert result["path"] == export_path
 
-        # Verify file content
         with open(export_path) as f:
             data = json.load(f)
         assert data["total_count"] == 1
@@ -115,6 +115,7 @@ async def test_export_to_json(admin, mock_qdrant):
 
 
 # ── import_from_json ────────────────────────────────────────────────
+
 
 @pytest.mark.asyncio
 async def test_import_from_json(admin, mock_qdrant):
@@ -135,34 +136,29 @@ async def test_import_from_json(admin, mock_qdrant):
         result = await admin.import_from_json(import_path, dedup_threshold=0)
         assert result["imported"] == 2
         assert result["path"] == import_path
-
-        # Verify upsert was called twice
-        assert mock_qdrant.upsert.call_count == 2
+        # Batch upsert called once for 2 items
+        assert mock_qdrant.upsert.call_count == 1
+        assert len(mock_qdrant.upsert.call_args.kwargs["points"]) == 2
     finally:
         os.unlink(import_path)
 
 
 # ── rebuild_index ────────────────────────────────────────────────────────
 
+
 @pytest.mark.asyncio
 async def test_rebuild_index(admin, mock_qdrant):
-    # Simulate original payload with all fields including "id" in payload
     mock_point = MagicMock()
     mock_point.id = "rebuild-id"
     mock_point.payload = {
-        "id": "rebuild-id",  # payload also stores id
+        "id": "rebuild-id",
         "content": "Rebuild test",
         "created_at": "2026-01-01T00:00:00Z",
         "recall_count": 5,
         "last_recalled_at": "2026-06-01T00:00:00Z",
     }
 
-    response1 = MagicMock()
-    response1.points = [mock_point]
-    response2 = MagicMock()
-    response2.points = []  # End pagination
-
-    mock_qdrant.query_points.side_effect = [response1, response2]
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
     result = await admin.rebuild_index()
 
@@ -170,23 +166,19 @@ async def test_rebuild_index(admin, mock_qdrant):
     assert result["rebuilt"] == 1
     assert result["errors"] == 0
 
-    # Verify upsert was called with original payload preserved (including "id")
     mock_qdrant.upsert.assert_called_once()
-    call_kwargs = mock_qdrant.upsert.call_args.kwargs
-    points = call_kwargs["points"]
+    points = mock_qdrant.upsert.call_args.kwargs["points"]
     assert len(points) == 1
     assert points[0].id == "rebuild-id"
-    # Original payload must be preserved intact — this is the key test
     payload = points[0].payload
-    assert payload["id"] == "rebuild-id"  # id in payload should NOT be lost
+    assert payload["id"] == "rebuild-id"
     assert payload["recall_count"] == 5
     assert payload["created_at"] == "2026-01-01T00:00:00Z"
-    # Vector should be the mocked encoding result (1024d)
     assert len(points[0].vector) == 1024
 
 
 @pytest.mark.asyncio
-async def test_rebuild_index_with_new_url(admin, mock_qdrant):
+async def test_rebuild_index_with_new_url_and_dim_change(admin, mock_qdrant):
     mock_point = MagicMock()
     mock_point.id = "rebuild-id"
     mock_point.payload = {
@@ -194,18 +186,19 @@ async def test_rebuild_index_with_new_url(admin, mock_qdrant):
         "recall_count": 0,
     }
 
-    response1 = MagicMock()
-    response1.points = [mock_point]
-    response2 = MagicMock()
-    response2.points = []
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
-    mock_qdrant.query_points.side_effect = [response1, response2]
+    async def fake_new_dim_batch(texts, url=None):
+        return [[0.2] * 1536 for _ in texts]
 
-    result = await admin.rebuild_index(new_embedding_url="http://new:9090/v1/embeddings")
+    with patch("memory_simple.admin._encode_batch", new=fake_new_dim_batch):
+        result = await admin.rebuild_index(new_embedding_url="http://new:9090/v1/embeddings")
 
     assert result["rebuilt"] == 1
-    # embedding_url should be updated on the service instance
     assert admin.service.embedding_url == "http://new:9090/v1/embeddings"
+    assert admin.service.vector_size == 1536
+    mock_qdrant.delete_collection.assert_called_once()
+    assert mock_qdrant.create_collection.call_count >= 1
 
 
 @pytest.mark.asyncio
@@ -217,21 +210,17 @@ async def test_rebuild_index_skips_empty_content(admin, mock_qdrant):
         "recall_count": 0,
     }
 
-    response1 = MagicMock()
-    response1.points = [mock_point]
-    response2 = MagicMock()
-    response2.points = []
-
-    mock_qdrant.query_points.side_effect = [response1, response2]
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
     result = await admin.rebuild_index()
 
     assert result["total"] == 1
-    assert result["rebuilt"] == 0  # empty content skipped
+    assert result["rebuilt"] == 0
     mock_qdrant.upsert.assert_not_called()
 
 
 # ── delete_all ────────────────────────────────────────────────────────
+
 
 @pytest.mark.asyncio
 async def test_delete_all(admin, mock_qdrant):
@@ -242,24 +231,19 @@ async def test_delete_all(admin, mock_qdrant):
 
 # ── purge_unused ────────────────────────────────────────────────────────
 
+
 @pytest.mark.asyncio
 async def test_purge_dry_run(admin, mock_qdrant):
-    # Memory with recall_count=0, never recalled
     mock_point = MagicMock()
     mock_point.id = "unused-id"
     mock_point.payload = {
         "content": "Unused memory",
-        "created_at": "2025-01-01T00:00:00Z",  # old
+        "created_at": "2025-01-01T00:00:00Z",
         "recall_count": 0,
         "last_recalled_at": None,
     }
 
-    response1 = MagicMock()
-    response1.points = [mock_point]
-    response2 = MagicMock()
-    response2.points = []  # End pagination
-
-    mock_qdrant.query_points.side_effect = [response1, response2]
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
     result = await admin.purge_unused(min_recall_count=0, unused_days=30, dry_run=True)
 
@@ -280,12 +264,7 @@ async def test_purge_execute(admin, mock_qdrant):
         "last_recalled_at": None,
     }
 
-    response1 = MagicMock()
-    response1.points = [mock_point]
-    response2 = MagicMock()
-    response2.points = []
-
-    mock_qdrant.query_points.side_effect = [response1, response2]
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
     result = await admin.purge_unused(min_recall_count=0, unused_days=30, dry_run=False)
 
@@ -296,7 +275,6 @@ async def test_purge_execute(admin, mock_qdrant):
 
 @pytest.mark.asyncio
 async def test_purge_respects_recall_count(admin, mock_qdrant):
-    # Memory with recall_count=5, should NOT be purged with min_recall_count=0
     mock_point = MagicMock()
     mock_point.id = "used-id"
     mock_point.payload = {
@@ -306,12 +284,7 @@ async def test_purge_respects_recall_count(admin, mock_qdrant):
         "last_recalled_at": "2026-01-01T00:00:00Z",
     }
 
-    response1 = MagicMock()
-    response1.points = [mock_point]
-    response2 = MagicMock()
-    response2.points = []
-
-    mock_qdrant.query_points.side_effect = [response1, response2]
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
     result = await admin.purge_unused(min_recall_count=0, dry_run=True)
 
@@ -320,22 +293,16 @@ async def test_purge_respects_recall_count(admin, mock_qdrant):
 
 @pytest.mark.asyncio
 async def test_purge_respects_unused_days(admin, mock_qdrant):
-    # Memory recalled recently, should NOT be purged
     mock_point = MagicMock()
     mock_point.id = "recent-id"
     mock_point.payload = {
         "content": "Recent memory",
         "created_at": "2026-01-01T00:00:00Z",
         "recall_count": 0,
-        "last_recalled_at": datetime.now(UTC).isoformat(),  # now
+        "last_recalled_at": datetime.now(UTC).isoformat(),
     }
 
-    response1 = MagicMock()
-    response1.points = [mock_point]
-    response2 = MagicMock()
-    response2.points = []
-
-    mock_qdrant.query_points.side_effect = [response1, response2]
+    mock_qdrant.scroll.return_value = ([mock_point], None)
 
     result = await admin.purge_unused(min_recall_count=0, unused_days=30, dry_run=True)
 

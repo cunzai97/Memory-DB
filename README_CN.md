@@ -23,7 +23,7 @@
 ```
 ┌──────────────┐      ┌─────────────┐       ┌──────────────┐
 │  MCP Server   │─────▶│    Qdrant   │◀──────│              │
-│  (3 tools)    │◀─────│  :6333      │       │ llama.cpp    │
+│  (4 tools)    │◀─────│  :6333      │       │ llama.cpp    │
 └──────────────┘      └─────────────┘       │  :8081       │
                                           │  /v1/embed   │
                                           └──────────────┘
@@ -132,7 +132,7 @@ store_memory(content="Python是一门动态类型的编程语言")
 → {"id": "e5f6g7h8-...", "deduped": true}  // 替换了重复记忆
 ```
 
-### `get_memories(query, limit=5, min_score=0.5)`
+### `get_memories(query, limit=5, min_score=0.5, tags?, days?)`
 
 语义搜索（余弦相似度）。返回按相似度降序排列的结果。低于 `min_score` 的结果会被过滤——用 0.8+ 做严格匹配，用低值（如 0.2）做广泛搜索。每次命中自动递增 `recall_count` 并更新 `last_recalled_at`。
 
@@ -145,19 +145,19 @@ get_memories(query="动态类型")
 get_memories(query="动态类型", min_score=0.2)
 ```
 
-### `update_memory(memory_id, content?, oldText?, newText?, tags?)`
+### `update_memory(memory_id, content?, old_text?, new_text?, tags?)`
 
 按 ID 更新记忆的内容和/或标签。支持两种模式：
 - **完整替换**: `content="..."` — 替换整个内容，向量重新编码。
-- **部分替换**: `oldText="匹配" newText="替换"` — 查找精确子串并替换，向量重新编码。
+- **部分替换**: `old_text="匹配" new_text="替换"` — 查找精确子串并替换，向量重新编码。
 
-content、tags 或 (oldText+newText) 至少提供一个。`content` 和 `(oldText+newText)` 互斥。返回 `{updated: true, id, changes, update_type}`。
+content、tags 或 (old_text+new_text) 至少提供一个。`content` 和 `(old_text+new_text)` 互斥。返回 `{updated: true, id, changes, update_type}`。
 
 ```
 update_memory(memory_id="a1b2c3d4-...", content="更新后的文本")
 → {"updated": true, "id": "a1b2c3d4-...", "changes": {"content": true}, "update_type": "full_replace"}
 
-update_memory(memory_id="a1b2c3d4-...", oldText="旧文本", newText="新文本")
+update_memory(memory_id="a1b2c3d4-...", old_text="旧文本", new_text="新文本")
 → {"updated": true, "id": "a1b2c3d4-...", "changes": {"content": true}, "update_type": "partial_replace"}
 
 update_memory(memory_id="a1b2c3d4-...", tags=["新标签"])
@@ -175,7 +175,7 @@ delete_memory(memory_id="a1b2c3d4-...")
 
 ### Embedding API 限制
 
-内容必须 <1024 tokens（embedding API 限制），超出会报 400 错误。
+超长文本（默认超过 1500 字符，可通过 `MAX_CHUNK_CHARS` 调整）会自动按段落/句子分块并共享 `group_id`，检索时自动按组去重聚合，避免超出 Embedding API 长度限制。
 
 ### Token 成本
 

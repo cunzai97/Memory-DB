@@ -7,7 +7,7 @@ from typing import Any
 
 from qdrant_client.http import models
 
-from memory_simple.embedding import encode as _encode
+from memory_simple.embedding import encode_batch as _encode_batch
 from memory_simple.service import MemoryService, _payload_to_dict
 
 logger = logging.getLogger(__name__)
@@ -33,38 +33,50 @@ class MemoryAdmin:
     async def _ensure_collection(self) -> None:
         await self.service._ensure_collection()
 
+    async def _scroll_all(self, batch_size: int = 100) -> list[Any]:
+        """Scroll through all points in the collection using Qdrant cursor pagination."""
+        all_points: list[Any] = []
+        next_offset: Any = None
+
+        while True:
+            points, next_offset = await self.client.scroll(
+                collection_name=self.collection,
+                limit=batch_size,
+                offset=next_offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not points:
+                break
+            all_points.extend(points)
+            if next_offset is None:
+                break
+
+        return all_points
+
     async def list_memories(
         self,
         limit: int = 100,
-        offset: int = 0,
+        offset: Any = None,
     ) -> list[dict[str, Any]]:
-        """List all memories (no search). For admin/export use."""
+        """List memories (no search). For admin/export use."""
         await self._ensure_collection()
 
-        results = await self.client.query_points(
+        points, _ = await self.client.scroll(
             collection_name=self.collection,
-            query=None,  # no vector search, just list
             limit=limit,
             offset=offset,
             with_payload=True,
             with_vectors=False,
         )
 
-        return [_payload_to_dict(point) for point in results.points]
+        return [_payload_to_dict(point) for point in points]
 
     async def export_to_json(self, path: str) -> dict[str, Any]:
         """Export all memories as plain JSON. For backup."""
         await self._ensure_collection()
-        all_memories = []
-        offset = 0
-        batch_size = 100
-
-        while True:
-            batch = await self.list_memories(limit=batch_size, offset=offset)
-            if not batch:
-                break
-            all_memories.extend(batch)
-            offset += batch_size
+        all_points = await self._scroll_all(batch_size=100)
+        all_memories = [_payload_to_dict(point) for point in all_points]
 
         export_data: dict[str, Any] = {
             "exported_at": datetime.now(UTC).isoformat(),
@@ -100,6 +112,20 @@ class MemoryAdmin:
         skipped = 0
         deduped_count = 0
 
+        if dedup_threshold == 0:
+            valid_items = [m for m in memories if m.get("content")]
+            skipped = len(memories) - len(valid_items)
+            for i in range(0, len(valid_items), 32):
+                batch = valid_items[i : i + 32]
+                res = await self.service.store_memories_batch(batch)
+                imported += res.get("stored", 0)
+            return {
+                "imported": imported,
+                "skipped": skipped,
+                "deduped": 0,
+                "path": path,
+            }
+
         for m in memories:
             content = m.get("content", "")
             if not content:
@@ -125,61 +151,80 @@ class MemoryAdmin:
     async def rebuild_index(
         self,
         new_embedding_url: str | None = None,
-        batch_size: int = 100,
+        batch_size: int = 32,
     ) -> dict[str, Any]:
         """Re-encode all memories with the current (or a new) embedding model.
 
-        Used when switching embedding models — keeps raw text intact,
-        replaces vectors only.
+        Automatically recreates the collection if the new model's vector dimension differs.
         """
         await self._ensure_collection()
         url = new_embedding_url or self.service.embedding_url
 
-        # Read all points with their ORIGINAL payloads directly from Qdrant
-        # (not through _payload_to_dict which drops payload fields like "id")
-        all_points: list[tuple[str, dict[str, Any]]] = []  # (point_id, original_payload)
-        offset = 0
-        while True:
-            results = await self.client.query_points(
-                collection_name=self.collection,
-                query=None,
-                limit=batch_size,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
-            )
-            if not results.points:
-                break
-            for point in results.points:
-                all_points.append((str(point.id), point.payload or {}))
-            offset += batch_size
+        raw_points = await self._scroll_all(batch_size=100)
+        all_points: list[tuple[str, dict[str, Any]]] = [
+            (str(point.id), point.payload or {}) for point in raw_points
+        ]
 
         total = len(all_points)
         rebuilt = 0
         errors = 0
+        collection_recreated = False
 
-        for point_id, original_payload in all_points:
+        # Filter non-empty contents
+        valid_points = [
+            (pid, payload, payload.get("content", ""))
+            for pid, payload in all_points
+        ]
+        non_empty = [(pid, payload, c) for pid, payload, c in valid_points if c]
+        for pid, _, c in valid_points:
+            if not c:
+                logger.warning("Skipping empty content: %s", pid)
+
+        for i in range(0, len(non_empty), batch_size):
+            batch = non_empty[i : i + batch_size]
+            texts = [c for _, _, c in batch]
             try:
-                content = original_payload.get("content", "")
-                if not content:
-                    logger.warning("Skipping empty content: %s", point_id)
+                vectors = await _encode_batch(texts, url=url)
+                if not vectors:
                     continue
-                vector = await _encode(content, url=url)
-                # Upsert with new vector but keep original payload intact
+                new_dim = len(vectors[0])
+
+                # Recreate collection if vector dimension changed
+                if (
+                    not collection_recreated
+                    and self.service.vector_size is not None
+                    and new_dim != self.service.vector_size
+                ):
+                    logger.info(
+                        "Vector dimension changed (%d -> %d); recreating collection '%s'",
+                        self.service.vector_size,
+                        new_dim,
+                        self.collection,
+                    )
+                    await self.client.delete_collection(collection_name=self.collection)
+                    await self.client.create_collection(
+                        collection_name=self.collection,
+                        vectors_config=models.VectorParams(
+                            size=new_dim,
+                            distance=models.Distance.COSINE,
+                        ),
+                    )
+                    await self.service._ensure_payload_indexes()
+                    self.service.vector_size = new_dim
+                    collection_recreated = True
+
+                qdrant_points = [
+                    models.PointStruct(id=pid, vector=vec, payload=payload)
+                    for (pid, payload, _), vec in zip(batch, vectors)
+                ]
                 await self.client.upsert(
                     collection_name=self.collection,
-                    points=[
-                        models.PointStruct(
-                            id=point_id,
-                            vector=vector,
-                            payload=original_payload,
-                        )
-                    ],
+                    points=qdrant_points,
                 )
-                rebuilt += 1
+                rebuilt += len(qdrant_points)
             except Exception as e:
-                logger.error("Rebuild error for %s: %s", point_id, e)
-                errors += 1
+                logger.error("Rebuild batch error: %s", e)
+                errors += len(batch)
 
         if new_embedding_url and url != self.service.embedding_url:
             self.service.embedding_url = url
@@ -221,25 +266,13 @@ class MemoryAdmin:
         """
         await self._ensure_collection()
 
-        # Fetch all memories and filter in Python
-        # (Qdrant doesn't support range queries on payload fields easily)
-        all_memories: list[dict[str, Any]] = []
-        offset = 0
-        batch_size = 100
-        while True:
-            batch = await self.list_memories(limit=batch_size, offset=offset)
-            if not batch:
-                break
-            all_memories.extend(batch)
-            offset += batch_size
+        all_points = await self._scroll_all(batch_size=100)
+        all_memories = [_payload_to_dict(point) for point in all_points]
 
-        # Filter by criteria
         to_delete: list[str] = []
         now = datetime.now(UTC)
 
         for m in all_memories:
-
-            # recall_count filter
             if min_recall_count is not None:
                 rc = m.get("recall_count", 0)
                 if isinstance(rc, dict):  # handle old bad data
@@ -247,7 +280,6 @@ class MemoryAdmin:
                 if rc > min_recall_count:
                     continue
 
-            # unused_days filter
             if unused_days is not None:
                 lra = m.get("last_recalled_at")
                 if lra is not None:
@@ -259,7 +291,6 @@ class MemoryAdmin:
                     except Exception:
                         pass
                 else:
-                    # never recalled — check created_at instead
                     created = m.get("created_at")
                     if created:
                         try:
@@ -285,7 +316,6 @@ class MemoryAdmin:
                 "criteria": criteria,
             }
 
-        # Batch delete
         if to_delete:
             await self.client.delete(
                 collection_name=self.collection,
