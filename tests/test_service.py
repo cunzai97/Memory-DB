@@ -400,3 +400,97 @@ async def test_update_memory_empty_content_rejected(svc, mock_qdrant):
 
     with pytest.raises(ValueError, match="non-empty"):
         await svc.update_memory(memory_id="test-id", content="")
+
+
+@pytest.mark.asyncio
+async def test_delete_long_memory_by_group_id(svc, mock_qdrant):
+    mock_qdrant.retrieve.return_value = []
+    c1 = MagicMock(id="chunk-1", payload={"group_id": "g-123", "chunk_index": 0})
+    c2 = MagicMock(id="chunk-2", payload={"group_id": "g-123", "chunk_index": 1})
+    mock_qdrant.scroll.return_value = ([c1, c2], None)
+
+    result = await svc.delete_memory(memory_id="g-123")
+    assert result == {"deleted": True, "id": "g-123", "deleted_chunks": 2}
+    mock_qdrant.delete.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_long_memory_by_chunk_id(svc, mock_qdrant):
+    c1 = MagicMock(id="chunk-1", payload={"group_id": "g-123", "chunk_index": 0})
+    c2 = MagicMock(id="chunk-2", payload={"group_id": "g-123", "chunk_index": 1})
+    mock_qdrant.retrieve.return_value = [c1]
+    mock_qdrant.scroll.return_value = ([c1, c2], None)
+
+    result = await svc.delete_memory(memory_id="chunk-1")
+    assert result == {"deleted": True, "id": "g-123", "deleted_chunks": 2}
+    mock_qdrant.delete.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_update_long_memory_tags_only_by_group_id(svc, mock_qdrant):
+    mock_qdrant.retrieve.return_value = []
+    c1 = MagicMock(id="chunk-1", payload={"group_id": "g-123", "chunk_index": 0})
+    c2 = MagicMock(id="chunk-2", payload={"group_id": "g-123", "chunk_index": 1})
+    mock_qdrant.scroll.return_value = ([c1, c2], None)
+
+    result = await svc.update_memory(memory_id="g-123", tags=["new-tag"])
+    assert result["updated"] is True
+    assert result["id"] == "g-123"
+    assert result["update_type"] == "tags_only"
+    assert result["changes"] == {"tags": True}
+    mock_qdrant.set_payload.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_update_long_memory_full_replace_by_group_id(svc, mock_qdrant):
+    mock_qdrant.retrieve.return_value = []
+    c1 = MagicMock(
+        id="chunk-1",
+        payload={
+            "group_id": "g-123",
+            "chunk_index": 0,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "recall_count": 4,
+            "tags": ["orig"],
+        },
+    )
+    c2 = MagicMock(
+        id="chunk-2",
+        payload={"group_id": "g-123", "chunk_index": 1, "recall_count": 2},
+    )
+    mock_qdrant.scroll.return_value = ([c1, c2], None)
+
+    result = await svc.update_memory(memory_id="g-123", content="short updated text")
+    assert result["updated"] is True
+    assert result["id"] == "g-123"
+    assert result["update_type"] == "full_replace"
+    assert result["changes"] == {"content": True}
+    mock_qdrant.delete.assert_called_once()
+    upserted = mock_qdrant.upsert.call_args.kwargs["points"][0]
+    assert upserted.id == "g-123"
+    assert upserted.payload["recall_count"] == 4
+    assert upserted.payload["tags"] == ["orig"]
+
+
+@pytest.mark.asyncio
+async def test_update_long_memory_partial_replace_by_chunk_id(svc, mock_qdrant):
+    c1 = MagicMock(
+        id="chunk-1",
+        payload={"group_id": "g-123", "chunk_index": 0, "content": "part one old"},
+    )
+    c2 = MagicMock(
+        id="chunk-2",
+        payload={"group_id": "g-123", "chunk_index": 1, "content": "part two"},
+    )
+    mock_qdrant.retrieve.return_value = [c1]
+    mock_qdrant.scroll.return_value = ([c1, c2], None)
+
+    result = await svc.update_memory(memory_id="chunk-1", old_text="old", new_text="new")
+    assert result["updated"] is True
+    assert result["id"] == "g-123"
+    assert result["update_type"] == "partial_replace"
+    assert result["changes"] == {"content": True}
+    upserted = mock_qdrant.upsert.call_args.kwargs["points"]
+    assert len(upserted) == 1
+    assert upserted[0].id == "chunk-1"
+    assert upserted[0].payload["content"] == "part one new"

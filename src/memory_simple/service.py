@@ -190,6 +190,7 @@ class MemoryService:
         """Create payload indexes for tags, created_at, and content full-text search."""
         index_specs: list[tuple[str, Any]] = [
             ("tags", models.PayloadSchemaType.KEYWORD),
+            ("group_id", models.PayloadSchemaType.KEYWORD),
             ("created_at", models.PayloadSchemaType.DATETIME),
             (
                 "content",
@@ -521,6 +522,51 @@ class MemoryService:
             for score_override, point in final_items
         ]
 
+    @staticmethod
+    def _group_filter(group_id: str) -> models.Filter:
+        return models.Filter(
+            must=[models.FieldCondition(key="group_id", match=models.MatchValue(value=group_id))]
+        )
+
+    async def _get_group_points(self, group_id: str) -> list[Any]:
+        """Fetch all chunk points belonging to a group_id, sorted by chunk_index."""
+        try:
+            scroll_res = await self.client.scroll(
+                collection_name=self.collection,
+                scroll_filter=self._group_filter(group_id),
+                limit=256,
+                with_payload=True,
+                with_vectors=False,
+            )
+            pts = scroll_res[0] if isinstance(scroll_res, tuple) else scroll_res
+            return sorted(pts, key=lambda p: (p.payload or {}).get("chunk_index", 0))
+        except Exception:
+            return []
+
+    async def _resolve_memory(self, memory_id: str) -> tuple[str | None, list[Any]]:
+        """Resolve a memory_id (either point ID or group_id) to (group_id, points)."""
+        try:
+            retrieved = await self.client.retrieve(
+                collection_name=self.collection,
+                ids=[memory_id],
+            )
+        except Exception:
+            retrieved = []
+
+        if retrieved:
+            pt = retrieved[0]
+            gid = (pt.payload or {}).get("group_id")
+            if gid:
+                group_pts = await self._get_group_points(gid)
+                return gid, (group_pts if group_pts else [pt])
+            return None, [pt]
+
+        group_pts = await self._get_group_points(memory_id)
+        if group_pts:
+            return memory_id, group_pts
+
+        return None, []
+
     async def update_memory(
         self,
         memory_id: str,
@@ -529,58 +575,154 @@ class MemoryService:
         new_text: str | None = None,
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Update a memory by ID. Supports full replace (content) or partial replace (old_text→new_text).
-
-        Args:
-            memory_id: The point ID to update.
-            content: New content text (optional). Full replace; vector is re-encoded.
-            old_text: Exact substring to find in current content for partial replace.
-            new_text: Replacement text for old_text. Must be used together with old_text.
-            tags: New tags list (optional). If provided, only payload is updated.
-
-        Returns:
-            {updated: True, id, changes: {content, tags}, update_type} or
-            {updated: False, id, error: "not_found" / "no_fields_provided" / ...}
-        """
+        """Update a memory by ID (supports both single-point ID and chunked group_id)."""
         await self._ensure_collection()
 
-        # Check existence first
-        try:
-            retrieved = await self.client.retrieve(
-                collection_name=self.collection,
-                ids=[memory_id],
-            )
-        except Exception:
-            return {"updated": False, "id": memory_id, "error": "not_found"}
-        if not retrieved:
+        group_id, points = await self._resolve_memory(memory_id)
+        if not points:
             return {"updated": False, "id": memory_id, "error": "not_found"}
 
         if content is None and tags is None and old_text is None and new_text is None:
             return {"updated": False, "id": memory_id, "error": "no_fields_provided"}
 
-        # Conflict: content and (old_text/new_text) are mutually exclusive
         if content is not None and (old_text is not None or new_text is not None):
             return {"updated": False, "id": memory_id, "error": "conflict"}
 
-        # Incomplete partial replace
         if (old_text is not None and new_text is None) or (new_text is not None and old_text is None):
             return {"updated": False, "id": memory_id, "error": "incomplete_partial_replace"}
 
         now_iso = datetime.now(UTC).isoformat()
-        update_payload: dict[str, Any] = {"updated_at": now_iso}
         if content is not None:
             content = content.strip()
             if not content:
                 raise ValueError("content must be non-empty")
-            update_payload["content"] = content
 
+        content_changed = False
+
+        # ── Grouped (multi-chunk) memory path ──────────────────────────
+        if group_id is not None:
+            if content is not None:
+                # Full replace: preserve metadata, delete old chunks, re-store new chunks
+                first_payload = points[0].payload or {}
+                created_at = first_payload.get("created_at") or now_iso
+                recall_count = max(int((p.payload or {}).get("recall_count", 0) or 0) for p in points)
+                last_recalled = first_payload.get("last_recalled_at")
+                final_tags = tags if tags is not None else first_payload.get("tags")
+
+                new_chunks = _chunk_text(content, self.max_chunk_chars, self.chunk_overlap)
+                vectors = await self._encode_texts(new_chunks)
+
+                await self.client.delete(
+                    collection_name=self.collection,
+                    points_selector=models.FilterSelector(filter=self._group_filter(group_id)),
+                )
+
+                new_points: list[models.PointStruct] = []
+                if len(new_chunks) > 1:
+                    for idx, (chunk, vec) in enumerate(zip(new_chunks, vectors)):
+                        cid = str(uuid.uuid4())
+                        pl: dict[str, Any] = {
+                            "id": cid,
+                            "content": chunk,
+                            "created_at": created_at,
+                            "updated_at": now_iso,
+                            "recall_count": recall_count,
+                            "last_recalled_at": last_recalled,
+                            "group_id": group_id,
+                            "chunk_index": idx,
+                            "chunk_total": len(new_chunks),
+                        }
+                        if final_tags is not None:
+                            pl["tags"] = final_tags
+                        new_points.append(models.PointStruct(id=cid, vector=vec, payload=pl))
+                else:
+                    pl = {
+                        "id": group_id,
+                        "content": new_chunks[0],
+                        "created_at": created_at,
+                        "updated_at": now_iso,
+                        "recall_count": recall_count,
+                        "last_recalled_at": last_recalled,
+                    }
+                    if final_tags is not None:
+                        pl["tags"] = final_tags
+                    new_points.append(models.PointStruct(id=group_id, vector=vectors[0], payload=pl))
+
+                await self.client.upsert(collection_name=self.collection, points=new_points)
+                content_changed = True
+            elif old_text is not None and new_text is not None:
+                matching = [
+                    p for p in points if old_text in str((p.payload or {}).get("content", ""))
+                ]
+                if not matching:
+                    return {"updated": False, "id": group_id, "error": "old_text_not_found"}
+
+                updated_contents: list[tuple[Any, str]] = []
+                for p in matching:
+                    cur = str((p.payload or {}).get("content", ""))
+                    rep = cur.replace(old_text, new_text).strip()
+                    if rep == cur:
+                        return {"updated": False, "id": group_id, "error": "no_change"}
+                    if not rep:
+                        raise ValueError("content must be non-empty")
+                    updated_contents.append((p, rep))
+
+                vectors = await self._encode_texts([c for _, c in updated_contents])
+                upsert_pts: list[models.PointStruct] = []
+                matching_ids = set()
+                for (p, new_c), vec in zip(updated_contents, vectors):
+                    pid = str(p.id)
+                    matching_ids.add(pid)
+                    pl = {**(p.payload or {}), "content": new_c, "updated_at": now_iso}
+                    if tags is not None:
+                        pl["tags"] = tags
+                    upsert_pts.append(models.PointStruct(id=pid, vector=vec, payload=pl))
+                await self.client.upsert(collection_name=self.collection, points=upsert_pts)
+
+                if tags is not None:
+                    sibling_ids = [str(p.id) for p in points if str(p.id) not in matching_ids]
+                    if sibling_ids:
+                        await self.client.set_payload(
+                            collection_name=self.collection,
+                            payload={"tags": tags, "updated_at": now_iso},
+                            points=sibling_ids,
+                        )
+                content_changed = True
+            else:
+                await self.client.set_payload(
+                    collection_name=self.collection,
+                    payload={"tags": tags, "updated_at": now_iso},
+                    points=models.FilterSelector(filter=self._group_filter(group_id)),
+                )
+
+            changes: dict[str, bool] = {}
+            if content_changed:
+                changes["content"] = True
+            if tags is not None:
+                changes["tags"] = True
+            update_type = (
+                "partial_replace"
+                if (old_text is not None and new_text is not None)
+                else ("full_replace" if content is not None else "tags_only")
+            )
+            return {
+                "updated": True,
+                "id": group_id,
+                "changes": changes,
+                "update_type": update_type,
+            }
+
+        # ── Single-point memory path ───────────────────────────────────
+        point = points[0]
+        update_payload: dict[str, Any] = {"updated_at": now_iso}
+        if content is not None:
+            update_payload["content"] = content
         if tags is not None:
             update_payload["tags"] = tags
 
-        content_changed = False
         if content is not None:
             new_vector = (await self._encode_texts([content]))[0]
-            original_payload = retrieved[0].payload or {}
+            original_payload = point.payload or {}
             merged_payload = {**original_payload, **update_payload}
             await self.client.upsert(
                 collection_name=self.collection,
@@ -594,7 +736,7 @@ class MemoryService:
             )
             content_changed = True
         elif old_text is not None and new_text is not None:
-            original_payload = retrieved[0].payload or {}
+            original_payload = point.payload or {}
             current_content = str(original_payload.get("content", ""))
             if old_text not in current_content:
                 return {"updated": False, "id": memory_id, "error": "old_text_not_found"}
@@ -623,14 +765,13 @@ class MemoryService:
             )
             content_changed = True
         else:
-            # Only tags changed — use set_payload (no vector change)
             await self.client.set_payload(
                 collection_name=self.collection,
                 payload={"tags": tags, "updated_at": now_iso},
                 points=[memory_id],
             )
 
-        changes: dict[str, bool] = {}
+        changes = {}
         if content_changed:
             changes["content"] = True
         if tags is not None:
@@ -652,29 +793,22 @@ class MemoryService:
         self,
         memory_id: str,
     ) -> dict[str, Any]:
-        """Delete a memory by ID.
-
-        Args:
-            memory_id: The point ID to delete.
-
-        Returns:
-            {deleted: True, id} or {deleted: False, id, error: "not_found"}
-        """
+        """Delete a memory by ID (supports both single-point ID and chunked group_id)."""
         await self._ensure_collection()
 
-        try:
-            retrieved = await self.client.retrieve(
+        group_id, points = await self._resolve_memory(memory_id)
+        if not points:
+            return {"deleted": False, "id": memory_id, "error": "not_found"}
+
+        if group_id is not None:
+            await self.client.delete(
                 collection_name=self.collection,
-                ids=[memory_id],
+                points_selector=models.FilterSelector(filter=self._group_filter(group_id)),
             )
-        except Exception:
-            return {"deleted": False, "id": memory_id, "error": "not_found"}
-        if not retrieved:
-            return {"deleted": False, "id": memory_id, "error": "not_found"}
+            return {"deleted": True, "id": group_id, "deleted_chunks": len(points)}
 
         await self.client.delete(
             collection_name=self.collection,
             points_selector=models.PointIdsList(points=[memory_id]),
         )
-
         return {"deleted": True, "id": memory_id}
